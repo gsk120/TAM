@@ -7,6 +7,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {requireWorkerSecret,workerSecretMatches} from '../server/worker-auth.js';
+import { windowsCredential } from '../pc-agent/platform.mjs';
 const entry=fileURLToPath(new URL('../pc-agent/index.mjs',import.meta.url));
 const secret='synthetic-process-key-0123456789abcdef';
 
@@ -57,4 +58,15 @@ test('Windows process starts polling with configured key without login or pairin
     await new Promise(r=>server.close(r));
     assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir())+path.sep));await rm(root,{recursive:true,force:true});
   }
+});
+
+test('Windows DPAPI retains the encrypted string format and decrypts after restarting the adapter', {
+  skip: process.platform !== 'win32',
+}, async () => {
+  const target = 'FamilyFinanceAI:synthetic-dpapi-test';
+  const input = JSON.stringify({ answer: 'synthetic answer', attempt: 'fixture' });
+  const encrypted = await windowsCredential(target)('protect', input);
+  assert.match(encrypted, /^[A-Za-z0-9+/]+=*$/);
+  assert.notEqual(encrypted, Buffer.from(input).toString('base64'));
+  assert.equal(await windowsCredential(target)('unprotect', encrypted), input);
 });

@@ -53,3 +53,8 @@ The GitHub Actions deployment workflow is deliberately disabled until `DEPLOY_EN
 - `test/`: fast unit tests for business logic
 - `.github/workflows/`: CI and Cloud Run deployment workflows
 - `PRD.md`: product requirements and historical project notes
+
+## AI worker on macOS
+
+See the [macOS worker guide](docs/guides/mac-worker.md) for the dedicated Codex login,
+Keychain setup, manual operation and recovery procedure.
