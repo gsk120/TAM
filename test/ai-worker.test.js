@@ -2,14 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {createServer} from 'node:http';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdir,mkdtemp,readdir,rm,writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {requireWorkerSecret,workerSecretMatches} from '../server/worker-auth.js';
 import { windowsCredential } from '../pc-agent/platform.mjs';
 const entry=fileURLToPath(new URL('../pc-agent/index.mjs',import.meta.url));
+const macEntry = fileURLToPath(new URL('./fixtures/worker-child.mjs', import.meta.url));
 const secret='synthetic-process-key-0123456789abcdef';
+const mac = process.platform === 'darwin';
+const startupSupported = mac || process.platform === 'win32';
+const testAddress = 'http://127.0.0.1:1';
 
 test('worker secret validation and constant-length digest comparison',()=>{
   for(const key of [undefined,'','x'.repeat(31),'x'.repeat(32)+' '])assert.throws(()=>requireWorkerSecret(key));
@@ -18,16 +22,58 @@ test('worker secret validation and constant-length digest comparison',()=>{
   for(const candidate of [undefined,'',secret+'x','x'.repeat(secret.length)])assert.equal(workerSecretMatches(candidate,secret),false);
 });
 
-test('process fails clearly before setup when secret is missing or old pair command is used',async()=>{
-  const root=await mkdtemp(path.join(os.tmpdir(),'ai-process-config-'));
-  const run=args=>new Promise((resolve,reject)=>{
-    const child=spawn(process.execPath,[entry,...args],{cwd:root,env:{...process.env,AI_WORKER_SECRET:''},windowsHide:true});
-    let output='';child.stdout.on('data',d=>output+=d);child.stderr.on('data',d=>output+=d);child.on('error',reject);child.on('close',code=>resolve({code,output}));
+async function runConfigCheck(t, { args, settings = {}, useMacConfig = mac }) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'ai-process-config-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+    !/^(AI_WORKER_SECRET|AI_SERVER_URL|LOCALAPPDATA|TAM_TEST_LOCAL)$/i.test(name)));
+  env.LOCALAPPDATA = root;
+
+  const local = path.join(root, 'worker.local');
+  if (useMacConfig) {
+    await mkdir(local, { mode: 0o700 });
+    const contents = Object.entries(settings).map(([name, value]) => `${name}=${value}\n`).join('');
+    await writeFile(path.join(local, 'worker.env'), contents, { mode: 0o600 });
+    env.TAM_TEST_LOCAL = local;
+  } else {
+    Object.assign(env, settings);
+  }
+
+  const result = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [useMacConfig ? macEntry : entry, ...args], {
+      cwd: root, env, windowsHide: true, timeout: 5000,
+    });
+    let output = '';
+    child.stdout.on('data', data => { output += data; });
+    child.stderr.on('data', data => { output += data; });
+    child.on('error', reject);
+    child.on('close', code => resolve({ code, output }));
   });
-  try{
-    const missing=await run(['run','http://localhost:8080']);assert.notEqual(missing.code,0);assert.match(missing.output,/AI_WORKER_SECRET/);
-    const legacy=await run(['pair','http://localhost:8080']);assert.notEqual(legacy.code,0);assert.match(legacy.output,/run 명령만/);
-  }finally{assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir())+path.sep));await rm(root,{recursive:true,force:true});}
+  assert.equal(result.code, 1, result.output);
+  assert.deepEqual(await readdir(root), useMacConfig ? ['worker.local'] : []);
+  if (useMacConfig) assert.deepEqual(await readdir(local), ['worker.env']);
+  return result.output;
+}
+
+test('process rejects a missing worker secret before setup', { skip: !startupSupported }, async t => {
+  const output = await runConfigCheck(t, {
+    args: mac ? ['run'] : ['run', testAddress],
+    settings: mac ? { AI_SERVER_URL: testAddress } : { AI_WORKER_SECRET: '' },
+  });
+  assert.match(output, /AI_WORKER_SECRET에 공백 없는 32자 이상의 무작위 비밀값을 설정하세요/);
+});
+
+test('process rejects a missing API address before setup', { skip: !startupSupported }, async t => {
+  const output = await runConfigCheck(t, {
+    args: ['run'],
+    settings: { AI_WORKER_SECRET: secret },
+  });
+  assert.match(output, /AI_SERVER_URL에 서버 기본 주소를 설정하세요/);
+});
+
+test('process rejects the old pair command before setup', async t => {
+  const output = await runConfigCheck(t, { args: ['pair', testAddress], useMacConfig: false });
+  assert.match(output, /pair는 지원하지 않습니다/);
 });
 
 test('Windows process starts polling with configured key without login or pairing', {skip:process.platform!=='win32'}, async()=>{

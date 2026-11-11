@@ -9,8 +9,8 @@
     "start": "node server/index.js",
     "build": "vite build",
     "lint": "oxlint",
-    "test": "node --test test/**/*.test.js",
-    "test:watch": "node --test --watch test/**/*.test.js",
+    "test": "node test/run.mjs",
+    "test:watch": "node test/run.mjs --watch",
     "check": "npm run lint && npm run test && npm run build",
     "preview": "vite preview"
   },
