@@ -19,6 +19,7 @@ import { readProtected, writeProtected } from '../pc-agent/state.mjs';
 const mac = process.platform === 'darwin';
 const cli = fileURLToPath(new URL('./fixtures/worker-cli.mjs', import.meta.url));
 const worker = fileURLToPath(new URL('./fixtures/worker-child.mjs', import.meta.url));
+const launcher = fileURLToPath(new URL('../pc-agent/worker-mac.sh', import.meta.url));
 const execute = promisify(execFile);
 const secret = 'synthetic-secret-never-used-in-production';
 const scope = { userId: 'fixture-user', conversationId: 'fixture-conversation' };
@@ -306,6 +307,8 @@ test('SIGKILL retains encrypted output and the next process sends it before clai
   await writeFile(settings, workerConfig);
   first.kill('SIGKILL');
   assert.deepEqual(await firstExit, [null, 'SIGKILL']);
+  assert.match((await execute(process.execPath, [worker, 'status'], { env })).stdout, /비정상 종료 후 남은 잠금/);
+  await assert.rejects(execute(process.execPath, [worker, 'restart'], { env }), /워커 잠금이 사용 중이거나 남아 있습니다/);
   assert.match(await readFile(path.join(home, 'pending-result.bin'), 'utf8'), /^v1:/);
   await rename(path.join(local, 'instance.lock'), path.join(local, 'verified-stale-lock'));
   const second = start();
@@ -378,6 +381,106 @@ test('stop rejects a reused PID without sending a signal or creating a stop mark
   assert.match((await execute(process.execPath, [worker, 'status'], { env })).stdout, /실행을 확인할 수 없습니다/);
   await assert.rejects(execute(process.execPath, [worker, 'stop'], { env }), /실행 중인 워커를 확인하지 못했습니다/);
   assert.deepEqual(await readdir(lock), ['owner.json']);
+});
+
+test('manual background lifecycle shares the foreground lock and preserves encrypted state on restart', {
+  skip: !mac, timeout: 20000,
+}, async t => {
+  let stopFixture;
+  t.after(() => stopFixture?.());
+  const root = await workspace(t);
+  const local = path.join(root.home, 'worker.local');
+  const mockNode = path.join(root.home, 'mock-node');
+  await writeFile(mockNode, '#!/bin/sh\nshift\nexec "$TAM_TEST_NODE" "$TAM_TEST_ENTRY" "$@"\n', { mode: 0o700 });
+  const env = {
+    ...process.env, TAM_TEST_LOCAL: local, AI_WORKER_NODE: mockNode,
+    TAM_TEST_NODE: process.execPath, TAM_TEST_ENTRY: worker,
+  };
+  const invoke = command => execute(launcher, [command], { env, cwd: os.tmpdir() });
+  stopFixture = () => invoke('stop').catch(() => {});
+  const events = [];
+  let claims = 0;
+  const base = await api(t, (action, body, _res, json) => {
+    events.push([action, body]);
+    if (action === 'claim') return json(++claims === 1 ? { job, scope } : { job: null });
+    if (action === 'context') return json(context);
+    json({ success: true });
+  });
+  const { home, target } = workerPaths(base, env, local);
+  await mkdir(home, { recursive: true, mode: 0o700 });
+  await rename(root.authHome, path.join(home, 'login'));
+  await writeFile(path.join(local, 'worker.env'),
+    `AI_SERVER_URL=${base}\nAI_WORKER_SECRET=${secret}\nAI_CODEX_EXECUTABLE="${cli}"\n`, { mode: 0o600 });
+
+  const foreground = spawn(process.execPath, [worker, 'run'], { env, stdio: 'ignore' });
+  const foregroundExit = childExit(foreground, t);
+  for (let i = 0; claims < 2 && i < 100; i++) await delay(50);
+  assert.equal(claims, 2);
+  assert.match((await invoke('start')).stdout, new RegExp(`이미 실행 중.*${foreground.pid}`));
+  assert.match((await invoke('status')).stdout, /실행 방식: 포그라운드/);
+  await invoke('stop');
+  assert.deepEqual(await foregroundExit, [0, null]);
+
+  const background = (await invoke('start')).stdout;
+  assert.match(background, /백그라운드 시작 완료/);
+  const pid = Number(background.match(/PID (\d+)/)[1]);
+  const { stdout: tty } = await execute('/bin/ps', ['-p', String(pid), '-o', 'tty=']);
+  assert.equal(tty.trim(), '??');
+  assert.match((await invoke('status')).stdout, new RegExp(`실행 중 \\(PID ${pid}\\)[\\s\\S]*백그라운드`));
+  assert.match((await invoke('start')).stdout, new RegExp(`이미 실행 중.*${pid}`));
+  await assert.rejects(invoke('run'), /이미 실행 중/);
+
+  const scopeDir = path.join(home, 'scopes', (await readdir(path.join(home, 'scopes')))[0], 'codex');
+  const session = path.join(scopeDir, 'calls');
+  const auth = path.join(home, 'codex-auth.bin');
+  const authBefore = await readFile(auth, 'utf8');
+  assert.match(authBefore, /^v1:/);
+  const spool = path.join(home, 'pending-result.bin');
+  const pending = { jobId: 'queued-fixture', attempt: 'fixture-attempt', answer: 'queued synthetic answer' };
+  await writeProtected(spool, pending, await macCredential(target, keychain), 'pending-result');
+  const eventIndex = events.length;
+  const restarted = (await invoke('restart')).stdout;
+  assert.match(restarted, new RegExp(`정상 종료를 확인했습니다 \\(PID ${pid}\\)`));
+  const newPid = Number(restarted.match(/재시작 완료 \(PID (\d+)/)[1]);
+  assert.notEqual(newPid, pid);
+  assert.deepEqual(events.slice(eventIndex).find(([action]) => action === 'complete'), ['complete', pending]);
+  assert.ok(events.slice(eventIndex).findIndex(([action]) => action === 'complete') <
+    events.slice(eventIndex).findLastIndex(([action]) => action === 'claim'));
+  await assert.rejects(stat(spool), { code: 'ENOENT' });
+  assert.equal(await readFile(auth, 'utf8'), authBefore);
+  assert.equal(await readFile(session, 'utf8'), 'run\n');
+
+  assert.match((await invoke('stop')).stdout, new RegExp(`정상 종료를 확인했습니다.*${newPid}`));
+  const stoppedClaims = claims;
+  await delay(700);
+  assert.equal(claims, stoppedClaims);
+  assert.throws(() => process.kill(newPid, 0), { code: 'ESRCH' });
+  assert.match((await invoke('status')).stdout, /정지됨/);
+  assert.match((await invoke('logs')).stdout, /답변 저장 완료/);
+});
+
+test('background startup reports missing configuration and AP authentication failure', {
+  skip: !mac, timeout: 10000,
+}, async t => {
+  const root = await workspace(t);
+  const local = path.join(root.home, 'worker.local');
+  const env = { ...process.env, TAM_TEST_LOCAL: local };
+  const invoke = command => execute(process.execPath, [worker, command], { env });
+  await assert.rejects(invoke('start'), /확인 전에 워커가 종료/);
+  assert.match((await invoke('status')).stdout, /설정 파일이 없습니다/);
+  assert.match((await invoke('logs')).stdout, /설정 파일이 없습니다/);
+  const base = await api(t, (_action, _body, res) => res.writeHead(401).end());
+  const { home } = workerPaths(base, env, local);
+  await mkdir(home, { recursive: true, mode: 0o700 });
+  await rename(root.authHome, path.join(home, 'login'));
+  await writeFile(path.join(local, 'worker.env'),
+    `AI_SERVER_URL=${base}\nAI_WORKER_SECRET=${secret}\nAI_CODEX_EXECUTABLE="${cli}"\n`, { mode: 0o600 });
+  await assert.rejects(invoke('restart'), /재시작 확인 전에 워커가 종료/);
+  for (const command of ['status', 'logs']) {
+    const { stdout } = await invoke(command);
+    assert.match(stdout, /AP 인증 또는 작업 권한 오류/);
+    assert.doesNotMatch(stdout, new RegExp(secret));
+  }
 });
 
 test('log failure is contained, log rotation is bounded and state writes are throttled', { skip: !mac }, async t => {

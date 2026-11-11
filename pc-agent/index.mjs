@@ -1,3 +1,4 @@
+import { fork } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { lstat, open, readFile } from 'node:fs/promises';
 import { parseEnv } from 'node:util';
@@ -45,9 +46,8 @@ function serverOrigin(raw) {
   return url.origin;
 }
 
-async function showLogs(home) {
-  const unavailable = '아직 워커 로그가 없습니다.';
-  if (!home) return console.log(unavailable);
+async function recentLog(home) {
+  if (!home) return '';
   const logPath = path.join(home, 'worker.log');
   let file;
   for (const candidate of [logPath, logPath + '.1']) {
@@ -56,30 +56,76 @@ async function showLogs(home) {
     });
     if (file) break;
   }
-  if (!file) return console.log(unavailable);
+  if (!file) return '';
   try {
     const { size } = await file.stat();
     const buffer = Buffer.alloc(Math.min(size, 65536));
     const { bytesRead } = await file.read(buffer, 0, buffer.length, size - buffer.length);
-    process.stdout.write(buffer.subarray(0, bytesRead));
+    return buffer.toString('utf8', 0, bytesRead);
   } finally { await file.close(); }
+}
+
+function startBackground(command) {
+  const child = fork(process.argv[1], ['background-run'], {
+    detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'], execArgv: [],
+  });
+  const action = command === 'restart' ? '재시작' : '시작';
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => finish(
+      new Error(`${action} 확인 시간이 지났습니다. 워커가 초기화 또는 AP 재시도 중일 수 있습니다. status와 logs를 확인하세요.`),
+    ), 30000);
+    function finish(error) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (child.connected) child.disconnect();
+      child.unref();
+      if (error) reject(error);
+      else {
+        console.log(`백그라운드 ${action} 완료 (PID ${child.pid}, AP 인증 확인).`);
+        resolve();
+      }
+    }
+    child.on('error', () => finish(new Error(`백그라운드 ${action} 프로세스를 실행하지 못했습니다.`)));
+    child.once('exit', (code, signal) => finish(
+      new Error(`백그라운드 ${action} 확인 전에 워커가 종료됐습니다 (${signal ?? code}). status와 logs를 확인하세요.`),
+    ));
+    child.once('message', message => {
+      if (message === 'ready') finish();
+    });
+  });
 }
 
 export async function main({ createMacCredential = macCredential, local = macRoot } = {}) {
   const [command = 'run', address] = process.argv.slice(2);
-  if (!(mac ? ['run', 'stop', 'status', 'logs', 'paths'] : ['run']).includes(command)) {
-    throw new Error('run 명령만 사용합니다. macOS 관리 명령은 stop, status, logs, paths입니다. pair는 지원하지 않습니다.');
+  const background = mac && command === 'background-run' && typeof process.send === 'function';
+  if (!background && !(mac ? ['run', 'start', 'stop', 'restart', 'status', 'logs', 'paths'] : ['run']).includes(command)) {
+    throw new Error(mac
+      ? 'macOS 명령은 run, start, stop, restart, status, logs, paths입니다. pair는 지원하지 않습니다.'
+      : 'run 명령만 사용합니다. macOS 관리 명령은 stop, status, logs, paths입니다. pair는 지원하지 않습니다.');
   }
   if (!mac && process.platform !== 'win32') throw new Error('Windows와 macOS에서 실행할 수 있습니다.');
 
-  if (mac && ['status', 'stop', 'logs'].includes(command)) {
-    const home = await manageInstance(local, command);
-    if (command === 'logs') await showLogs(home);
+  if (mac && ['start', 'restart', 'status', 'stop', 'logs'].includes(command)) {
+    if (address) throw new Error(`${command}에는 인수를 지정하지 않습니다.`);
+    const home = await manageInstance(local, command, startBackground);
+    if (command === 'logs') {
+      const workerLog = await recentLog(home);
+      const startupLog = await recentLog(local);
+      if (workerLog) process.stdout.write(workerLog);
+      if (startupLog) console.log('백그라운드 초기화 오류 기록\n' + startupLog.trimEnd());
+      if (!workerLog && !startupLog) console.log('아직 워커 로그가 없습니다.');
+    }
+    if (command === 'status') {
+      const startupLog = await recentLog(local);
+      if (startupLog) console.log('마지막 백그라운드 초기화 오류\n' + startupLog.trimEnd().split('\n').at(-1));
+    }
     return;
   }
   const configFile = path.join(local, 'worker.env');
   if (command === 'paths') {
-    console.log(`설정: ${configFile}\n로컬 관리 정보: ${path.join(local, 'current-instance.json')}\n상태 루트: ${path.join(local, 'state')}`);
+    console.log(`설정: ${configFile}\n로컬 관리 정보: ${path.join(local, 'current-instance.json')}\n상태 루트: ${path.join(local, 'state')}\n백그라운드 초기화 오류 로그: ${path.join(local, 'worker.log')}`);
     const settings = await macConfig(configFile, false);
     const rawUrl = address || settings.AI_SERVER_URL;
     if (!rawUrl) return console.log('worker.env에 AI_SERVER_URL을 설정하면 AP별 경로와 Keychain 항목을 확인할 수 있습니다.');
@@ -88,6 +134,19 @@ export async function main({ createMacCredential = macCredential, local = macRoo
     return;
   }
 
+  try {
+    await run({ local, configFile, createMacCredential, address, background });
+  } catch (error) {
+    if (background && error.code !== 'WORKER_LOCKED') {
+      await privateDirectory(local);
+      createTelemetry(local).log(error instanceof TypeError
+        ? '워커 설정 또는 파일 경로를 확인하세요.' : error.message);
+    }
+    throw error;
+  }
+}
+
+async function run({ local, configFile, createMacCredential, address, background }) {
   const env = { ...process.env };
   if (mac) {
     const settings = await macConfig(configFile, true);
@@ -120,7 +179,8 @@ export async function main({ createMacCredential = macCredential, local = macRoo
   await privateDirectory(home);
   const shutdown = new AbortController();
   const stop = () => shutdown.abort(new Error('정상 종료 요청'));
-  const instance = await lockInstance(mac ? local : home, stop, mac ? key : null);
+  const instance = await lockInstance(mac ? local : home, stop, mac ? key : null,
+    background ? 'background' : 'foreground');
   const telemetry = createTelemetry(home, { fileLog: mac });
   const request = createRequest(base, token);
   let finalState = '종료됨';
@@ -130,7 +190,7 @@ export async function main({ createMacCredential = macCredential, local = macRoo
   try {
     await telemetry.phase('시작 중');
     const credential = mac ? await createMacCredential(target) : windowsCredential(target);
-    telemetry.log('AI 분석 프로세스 실행 중. 종료: Ctrl+C');
+    telemetry.log(background ? 'AI 분석 프로세스 실행 중. 종료: worker-mac.sh stop' : 'AI 분석 프로세스 실행 중. 종료: Ctrl+C');
     await runWorker({
       home, authHome, credential, signal: shutdown.signal,
       prepareExecutable: () => locateCodex(env),
@@ -151,21 +211,33 @@ export async function main({ createMacCredential = macCredential, local = macRoo
         });
       },
       onState: telemetry.phase, log: telemetry.log,
+      onReady: () => {
+        if (background && !shutdown.signal.aborted && process.connected) process.send('ready', () => {});
+      },
+      onShutdownStorageFailure: async () => {
+        if (!mac) return;
+        finalState = '오류로 종료됨';
+        process.exitCode = 1;
+        await telemetry.failure('정상 종료 전 결과를 디스크에 저장하지 못했습니다.');
+      },
       preflight: mac ? () => loadMacLogin({ home, authHome, credential }) : undefined,
     });
   } catch (error) {
-    if (!shutdown.signal.aborted || error.code === 'WORKER_CHILD_REMAINS') {
+    const expectedAbort = error === shutdown.signal.reason || error.cause === shutdown.signal.reason;
+    if (!shutdown.signal.aborted || error.code === 'WORKER_CHILD_REMAINS' || (mac && !expectedAbort)) {
       finalState = '오류로 종료됨';
-      telemetry.log([401, 403].includes(error.status)
+      const message = [401, 403].includes(error.status)
         ? 'AP 인증 또는 작업 권한 오류입니다. AI_WORKER_SECRET과 작업 권한을 확인하세요.'
         : error instanceof SyntaxError || error instanceof TypeError
           ? '워커 설정 또는 상태 파일 형식을 확인하세요.'
-          : error.message);
+          : error.message;
+      telemetry.log(message);
+      if (mac) await telemetry.failure(message);
       process.exitCode = 1;
     }
   } finally {
     try { await telemetry.phase(finalState); } finally {
-      try { await instance.release(); } finally {
+      try { await instance.release(finalState); } finally {
         process.off('SIGTERM', stop);
         process.off('SIGINT', stop);
       }

@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -eq 0 ]; then
+  printf '%s\n' '사용법: ./tam {start|stop|restart|status|logs|run|paths}'
+  exit 0
+fi
+
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec "$project_dir/pc-agent/worker-mac.sh" "$@"

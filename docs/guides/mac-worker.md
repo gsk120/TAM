@@ -4,7 +4,7 @@
 
 ## 처음 설정하기
 
-1. Intel 또는 Apple Silicon Mac에서 Node.js 22.13 이상 22.x와 실행 가능한 Codex CLI를 준비합니다. `node --version`과 `codex --version`으로 확인합니다. 저장소 루트에서 `./pc-agent/worker-mac.sh paths`를 실행하면 설정 없이 기본 경로가 나옵니다.
+1. Intel 또는 Apple Silicon Mac에서 Node.js 22.13 이상 22.x와 실행 가능한 Codex CLI를 준비합니다. `node --version`과 `codex --version`으로 확인합니다. 저장소 루트에서 `./tam paths`를 실행하면 설정 없이 기본 경로가 나옵니다.
 2. 저장소 루트에서 전용 설정 파일을 준비합니다. 기존 파일이 있다면 내용을 유지하며 편집합니다.
 
    ```sh
@@ -50,13 +50,19 @@
 
 | 작업 | 명령 |
 |---|---|
-| 시작 | `./pc-agent/worker-mac.sh run` |
-| 정상 종료 | 다른 터미널에서 `./pc-agent/worker-mac.sh stop` 또는 실행 중 터미널에서 Ctrl+C |
-| 상태 확인 | `./pc-agent/worker-mac.sh status` |
-| 최근 로그 | `./pc-agent/worker-mac.sh logs` |
-| 설정·저장 경로 및 Keychain 항목 | `./pc-agent/worker-mac.sh paths` |
+| 백그라운드 시작 | `./tam start` |
+| 포그라운드 시작 | `./tam run` |
+| 정상 종료 | `./tam stop` 또는 포그라운드 터미널에서 Ctrl+C |
+| 백그라운드 재시작 | `./tam restart` |
+| 상태 확인 | `./tam status` |
+| 최근 로그 | `./tam logs` |
+| 설정·저장 경로 및 Keychain 항목 | `./tam paths` |
 
-시작은 포그라운드 방식이므로 터미널 세션을 유지합니다. `status`, `stop`, `logs`는 AP나 `worker.env`를 읽지 않고 프로젝트의 인스턴스 기록을 사용합니다. 상태의 마지막 AP 성공 시각은 최대 약 30초 간격으로 반영되며 최근 API 오류도 표시합니다. 실시간 로그는 `paths`의 파일을 `tail -F`로 확인합니다. 워커 로그는 약 1MiB에서 회전하며 직전 파일 `worker.log.1` 하나를 보관합니다.
+`start`는 워커를 별도의 터미널 세션으로 분리합니다. AP 작업 조회가 한 번 성공하면 시작 완료와 PID를 표시합니다. 30초 안에 조회가 성공하지 않으면 명령은 오류를 반환하며, 워커는 초기화 또는 연결 재시도 중일 수 있습니다. `status`와 `logs`로 확인하세요. `run`과 `start`는 프로젝트별 잠금을 공유합니다. `stop`은 최대 30초 동안 해당 워커의 정상 종료를 확인합니다. `restart`는 이전 워커의 정상 종료가 확인된 뒤 기동하고, 이미 정지된 상태에서는 바로 기동합니다.
+
+부팅·로그인 시 시작하거나 종료된 워커를 다시 실행하는 서비스는 등록하지 않습니다. 계획된 재부팅 전에는 `stop`의 정상 종료 확인을 기다리세요. 재부팅 후 로그인하여 저장소 루트에서 `./tam start`를 실행합니다. 비정상 종료로 잠금이 남으면 아래 복구 절차를 따릅니다.
+
+`status`, `stop`, `logs`는 AP에 연결하거나 `worker.env`를 읽지 않고 프로젝트의 인스턴스 기록을 사용합니다. `status`는 PID, 실행 방식, 최근 상태와 API 오류를 표시합니다. 마지막 AP 성공 시각은 최대 약 30초 간격으로 반영합니다. `logs`에는 기존 AP별 워커 로그와 AP별 로그를 열기 전 발생한 초기화 오류 기록이 표시됩니다. 초기화 오류 기록은 `worker.local/worker.log`에 있습니다. 실시간 로그는 `paths`의 경로를 `tail -F`로 확인합니다. 워커 로그는 약 1MiB에서 회전하며 직전 파일 `worker.log.1` 하나를 보관합니다.
 
 ## 장애 복구
 

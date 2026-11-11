@@ -49,7 +49,8 @@ function keepLease({ identity, request, signal, interval, leaseBudget, log }) {
 export async function runWorker({
   home, authHome, credential, request, executable, signal, onChild = async () => {},
   onChildExit, prepareExecutable = async () => executable, storeResult = writeProtected,
-  preflight = async () => {}, onState = async () => {}, log = console.log,
+  preflight = async () => {}, onState = async () => {}, onReady = () => {}, log = console.log,
+  onShutdownStorageFailure = async () => {},
   pause = delay, now = Date.now, heartbeatInterval = 10000, leaseBudget = 45000,
 }) {
   const spool = path.join(home, 'pending-result.bin');
@@ -89,6 +90,7 @@ export async function runWorker({
         }
         if (signal.aborted) {
           log('정상 종료 전 마지막 저장 시도도 실패했습니다. 메모리 결과는 재시작으로 복구할 수 없습니다.');
+          await onShutdownStorageFailure();
           return false;
         }
         await onState('결과 저장 실패 · 디스크 확인 필요');
@@ -123,6 +125,7 @@ export async function runWorker({
     if (!authenticated) {
       log('AP 인증 완료. 대기 중인 질문을 조회합니다.');
       authenticated = true;
+      onReady();
     }
     if (!claimed.job) {
       await onState('대기 중');
