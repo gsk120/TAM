@@ -24,20 +24,25 @@ export const RULES = {
   category: 'costType fixed/variable/one_off. 예산은 최신 적용월 값, 시나리오 프리셋, 기본예산 순이다.',
   assets: '저장된 월별 잔액만 사용한다. 현금+투자=총자산, 총자산-부채=순자산. 누락 월을 0으로 단정하거나 보간하지 않는다.',
 };
+
+export function effectiveCategoryBudgets(db, month) {
+  const prior = Object.keys(db.monthlyBudgets || {}).filter(value => value <= month).sort().reverse();
+  return Object.fromEntries((db.categories || []).map(category => {
+    const name = category.name;
+    const source = prior.find(value => db.monthlyBudgets[value]?.[name] !== undefined);
+    return [name, source ? db.monthlyBudgets[source][name]
+      : db.customBudgetPresets?.[db.activeScenario]?.budgets?.[name] ?? (Number(category.defaultBudget) || 0)];
+  }));
+}
+
 export function makeSnapshot(db, at = new Date().toISOString()) {
   const fields = ['date','amount','category','category_id','type','description','memo','owner','account','payment_method','asset_type'];
   const transactions = (db.transactions || []).map(t => Object.fromEntries(fields.filter(k => t[k] !== undefined).map(k => [k,t[k]])));
   const data = { transactions, categories: db.categories || [], incomeCategories: db.incomeCategories || [], familyMembers: db.familyMembers || [], monthlyBudgets: db.monthlyBudgets || {}, assetStructure: db.assetStructure, monthlyAssetSnapshots: db.monthlyAssetSnapshots || {} };
   const months = [...new Set([...transactions.map(t => t.date.slice(0,7)), ...Object.keys(data.monthlyBudgets), ...Object.keys(data.monthlyAssetSnapshots)])].filter(m => /^\d{4}-(0[1-9]|1[0-2])$/.test(m)).sort();
-  const metrics = months.map(month => {
-    const budgets = {};
-    const prior = Object.keys(data.monthlyBudgets).filter(m => m <= month).sort().reverse();
-    for (const category of data.categories) {
-      const source = prior.find(m => data.monthlyBudgets[m][category.name] !== undefined);
-      budgets[category.name] = source ? data.monthlyBudgets[source][category.name] : db.customBudgetPresets?.[db.activeScenario]?.budgets?.[category.name] ?? Number(category.defaultBudget || 0);
-    }
-    return calculateMonthlyMetrics(transactions, month, budgets, data.categories, data.incomeCategories);
-  });
+  const metrics = months.map(month => calculateMonthlyMetrics(
+    transactions, month, effectiveCategoryBudgets(db, month), data.categories, data.incomeCategories
+  ));
   const assetMetrics = Object.entries(data.monthlyAssetSnapshots).map(([month, snapshot]) => {
     const sum = group => Object.values(snapshot[group] || {}).reduce((n,v) => n + (Number(v)||0),0);
     const assets = sum('cash') + sum('invest'); const debt = sum('debt');
@@ -52,20 +57,21 @@ export class AiService {
     Object.assign(this, { withUser, withWorker, snapshot, allowed, workerSecret, clock });
   }
   async authorize(userId) { if (!await this.allowed(userId)) throw problem(403,'AI 기능 사용 권한이 없습니다.'); }
+
   async web(userId, action, input = {}) {
     await this.authorize(userId);
     const devices=await this.withWorker(s=>s.list('process'));
     return this.withUser(userId, async s => {
       const now = this.clock();
       if (action === 'overview') {
-        return {conversations:(await s.list('conversation')).reverse(),available:devices.some(d=>!d.revoked&&Date.parse(now)-Date.parse(d.lastSeen)<60000)};
+        return {conversations:(await s.list('conversation')).filter(c=>c.source!=='tpa').reverse(),available:devices.some(d=>!d.revoked&&Date.parse(now)-Date.parse(d.lastSeen)<60000)};
       }
       if (action === 'create') {
         if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(input.month || '')) throw problem(400,'분석 기준월을 선택하세요.');
         const c={id:randomUUID(),title:'새 대화',month:input.month,sessionId:null,createdAt:now,updatedAt:now};
         await s.put('conversation',c.id,c); return c;
       }
-      const c=await s.get('conversation',input.conversationId); if (!c) throw problem(404,'대화를 찾을 수 없습니다.');
+      const c=await s.get('conversation',input.conversationId); if (!c || c.source==='tpa') throw problem(404,'대화를 찾을 수 없습니다.');
       const latest=c.latestJobId ? await s.get('job',c.latestJobId) : null;
       const device=latest?.deviceId ? devices.find(d=>d.id===latest.deviceId) : devices.filter(d=>!d.revoked).at(-1);
       if (action==='detail') return {available:devices.some(d=>!d.revoked&&Date.parse(now)-Date.parse(d.lastSeen)<60000),conversation:c,messages:(await s.list('message',c.id)).sort((a,b)=>(a.sequence||0)-(b.sequence||0)),job:latest ? {id:latest.id,status:latest.status,createdAt:latest.createdAt,error:latest.status==='failed'?'AI 분석을 완료하지 못했습니다. 잠시 후 다시 질문해 주세요.':undefined,connectionLost:connectionLost(latest,device,Date.parse(now))} : null};
@@ -94,12 +100,12 @@ export class AiService {
       if(action==='claim'){
         const jobs=await workers.listJobs();
         // Uncertain running work is never automatically issued again.
-        for(const {userId,job:j} of jobs.filter(({job})=>job.status==='running'&&job.deviceId===id)){
+        for(const {userId,job:j} of jobs.filter(({job})=>job.source!=='tpa'&&job.status==='running'&&job.deviceId===id)){
           if(await this.allowed(userId))return {job:null};
           await workers.forUser(userId).put('job',j.id,{...j,status:'failed',attempt:null,error:'AI 사용 권한이 해제되었습니다.'});
         }
         for(const {userId,job:j} of jobs){
-          if(j.status!=='queued'||!await this.allowed(userId))continue;
+          if(j.source==='tpa'||j.status!=='queued'||!await this.allowed(userId))continue;
           const s=workers.forUser(userId);
           const c=await s.get('conversation',j.conversationId);
           if(!c)continue;
@@ -128,7 +134,7 @@ export class AiService {
         const snap=makeSnapshot(await this.snapshot(userId),now);
         const history=(await s.list('message',c.id)).filter(m=>m.id!==j.messageId).sort((a,b)=>(a.sequence||0)-(b.sequence||0));
         await s.put('job',j.id,{...j,metadata:snap.metadata});
-        return {snapshot:snap,history,question:j.question,month:c.month};
+        return {snapshot:snap,history,question:j.question,month:c.month,referenceDate:j.referenceDate};
       }
       if(action==='fail') {await s.put('job',j.id,{...j,status:'failed',error:String(input.error||'CLI 실행 실패').slice(0,1000)});return {success:true};}
       if(action==='complete') {
@@ -139,7 +145,7 @@ export class AiService {
         if(input.recovered){const mid=randomUUID();await s.put('message',mid,{id:mid,conversationId:c.id,role:'system',content:'AI 세션을 다시 연결했으며, 최신 가계부 데이터로 갱신했습니다',createdAt:now,sequence:(c.messageSequence||0)+1});}
         const mid=randomUUID();await s.put('message',mid,{id:mid,conversationId:c.id,role:'assistant',content:answer,metadata,sequence:(c.messageSequence||0)+(input.recovered?2:1),createdAt:new Date(Date.parse(now)+1).toISOString()});
         await s.put('conversation',c.id,{...c,sessionId:input.sessionId,sessionScope:'isolated-v1',metadata,messageSequence:(c.messageSequence||0)+(input.recovered?2:1),updatedAt:now});
-        await s.put('job',j.id,{...j,status:'completed',completedAt:now});return {success:true};
+        await s.put('job',j.id,{...j,status:'completed',completedAt:now,answerId:mid});return {success:true};
       }
       throw problem(400,'잘못된 PC 동작입니다.');
     });

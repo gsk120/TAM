@@ -4,6 +4,7 @@ import { AiService, connectionLost, makeSnapshot, hashCredential } from '../serv
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { runCodex } from '../pc-agent/codex-runner.mjs';
+import { calculateTpaBudget } from '../server/tpa-finance.js';
 
 function fixture() {
   let users=new Map(),workers=new Map(),now=Date.parse('2026-10-15T00:00:00Z');
@@ -36,6 +37,85 @@ function fixture() {
 }
 async function paired(f){const token=f.getSecret();await f.service.device(token,'claim');return {token};}
 async function conversation(f,user='owner'){return f.service.web(user,'create',{month:'2026-10'});}
+
+test('TPA daily budget matches regular spending rules and excludes entries after the report date', () => {
+  const db = {
+    categories: [
+      { name: '식비', costType: 'variable', defaultBudget: 700 },
+      { name: '의료비', costType: 'fixed', defaultBudget: 500 },
+      { name: '가전', costType: 'one_off', defaultBudget: 0 },
+    ],
+    monthlyBudgets: { '2026-08': { 식비: 1000 }, '2026-10': { 식비: 1100 }, '2026-11': { 식비: 1800 } },
+    activeScenario: 'family',
+    customBudgetPresets: { family: { budgets: { 의료비: 400 } } },
+    transactions: [
+      { date: '2026-10-01', type: '지출', category: '식비', amount: 330 },
+      { date: '2026-10-10', type: '지출', category: '식비', amount: -30 },
+      { date: '2026-10-08', type: '지출', category: '의료비', amount: 200 },
+      { date: '2026-10-14', type: '수입', category: '실비', amount: 50 },
+      { date: '2026-10-15', type: '지출', category: '가전', amount: 700 },
+      { date: '2026-10-16', type: '지출', category: '식비', amount: 650 },
+    ],
+  };
+  assert.deepEqual(calculateTpaBudget(db, '2026-10-15'), {
+    referenceDate: '2026-10-15', totalBudget: 1500, spent: 450, remaining: 1050,
+    usagePercent: 30, remainingDays: 17, dailyAllowance: 61,
+  });
+  assert.equal(calculateTpaBudget({ categories: [] }, '2028-02-29').dailyAllowance, null);
+  assert.throws(() => calculateTpaBudget(db, '2026-02-29'), { status: 400 });
+  db.transactions.push({ date: '2026-10-31', type: '지출', category: '식비', amount: 500 });
+  const overBudget = calculateTpaBudget(db, '2026-10-31');
+  assert.equal(overBudget.remaining, -100);
+  assert.equal(overBudget.remainingDays, 1);
+  assert.equal(overBudget.dailyAllowance, 0);
+});
+
+test('TPA budget authentication is isolated and works with web AI disabled', async t => {
+  const { default: express } = await import('express');
+  const { createAiRouter } = await import('../server/ai-routes.js');
+  const f = fixture();
+  const secret = 'synthetic-tpa-secret-0123456789abcdef';
+  const prior = process.env.AI_ENABLED;
+  process.env.AI_ENABLED = 'false';
+  t.after(() => {
+    if (prior === undefined) delete process.env.AI_ENABLED;
+    else process.env.AI_ENABLED = prior;
+  });
+  const loaded = [];
+  const app = express();
+  app.use(express.json());
+  app.use('/api/ai', createAiRouter((_req, res) => res.sendStatus(401), {
+    service: f.service,
+    tpa: {
+      config: () => ({ userId: 'owner', secret, workerSecret: f.getSecret(), webSecret: 'synthetic-user-secret' }),
+      load: async userId => {
+        loaded.push(userId);
+        return { ...f.databases.get(userId), userInfo: { id: userId } };
+      },
+    },
+  }));
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await new Promise(resolve => server.once('listening', resolve));
+  const base = `http://127.0.0.1:${server.address().port}/api/ai`;
+  const call = (path, token, body) => fetch(base + path, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  assert.equal((await call('/tpa/budget?date=2026-10-15', f.getSecret())).status, 401);
+  assert.equal((await call('/tpa/budget?date=2026-10-15', 'web-token')).status, 401);
+  assert.equal((await call('/pc/claim', secret, {})).status, 404);
+  assert.equal((await call('/overview', secret)).status, 404);
+  const budget = await call('/tpa/budget?date=2026-10-15&userId=another-owner', secret);
+  assert.equal(budget.status, 200);
+  assert.equal(budget.headers.get('cache-control'), 'no-store');
+  assert.equal((await budget.json()).totalBudget, 0);
+  assert.deepEqual(loaded, ['owner']);
+  const input = { requestId: 'a'.repeat(64), text: '가계부 분석', referenceDate: '2026-10-15' };
+  assert.equal((await call('/tpa/jobs', secret, input)).status, 404);
+  assert.equal((await call(`/tpa/jobs/${input.requestId}`, secret)).status, 404);
+});
 
 test('worker key rejects missing, incorrect, legacy and rotated credentials',async()=>{
   const f=fixture();await assert.rejects(f.service.web('other','overview'),{status:403});

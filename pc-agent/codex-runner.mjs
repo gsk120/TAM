@@ -11,7 +11,7 @@ export function runCodex({command,args=[],cwd,env,prompt,sessionId,signal,onSess
     flags.push('-');
     // No shell interpolation. The prompt travels only through stdin.
     if (signal?.aborted) return reject(signal.reason);
-    const group = process.platform === 'darwin';
+    const group = process.platform !== 'win32';
     const child = spawnProcess(command, [...args, ...flags], {
       cwd, env, windowsHide: true, detached: group, stdio: ['pipe', 'pipe', 'pipe'],
     });

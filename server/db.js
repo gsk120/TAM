@@ -336,16 +336,19 @@ export async function createUser({ username, password, household_name, initial_m
 }
 
 // 특정 user_id의 전체 DB 조회
-export async function getFullDatabase(userId) {
-  const db = await getDb();
+export async function getFullDatabase(userId, pool, signal) {
   if (!userId) throw new Error('user_id is required to fetch database');
-
-  const tRes = await db.query('SELECT * FROM transactions WHERE user_id = $1 ORDER BY date DESC, id DESC', [userId]);
-  const bRes = await db.query('SELECT * FROM monthly_budgets WHERE user_id = $1', [userId]);
-  const aRes = await db.query('SELECT * FROM monthly_assets WHERE user_id = $1', [userId]);
-  const pRes = await db.query('SELECT * FROM custom_budget_presets WHERE user_id = $1', [userId]);
-  const sRes = await db.query('SELECT * FROM settings WHERE user_id = $1', [userId]);
-  const uRes = await db.query('SELECT id, username, household_name FROM users WHERE id = $1', [userId]);
+  const db = pool ?? await getDb();
+  const query = sql => {
+    signal?.throwIfAborted();
+    return db.query(sql, [userId]);
+  };
+  const tRes = await query('SELECT * FROM transactions WHERE user_id = $1 ORDER BY date DESC, id DESC');
+  const bRes = await query('SELECT * FROM monthly_budgets WHERE user_id = $1');
+  const aRes = await query('SELECT * FROM monthly_assets WHERE user_id = $1');
+  const pRes = await query('SELECT * FROM custom_budget_presets WHERE user_id = $1');
+  const sRes = await query('SELECT * FROM settings WHERE user_id = $1');
+  const uRes = await query('SELECT id, username, household_name FROM users WHERE id = $1');
 
   const transactionsRows = tRes.rows;
   const budgetRows = bRes.rows;
@@ -427,6 +430,26 @@ export async function getFullDatabase(userId) {
       { id: 'm2', name: '아내', color: '#ec4899' },
       { id: 'm3', name: '가족공동', color: '#10b981' },
     ],
+  };
+}
+
+// The local Worker reads an existing TAM database without running AP migrations.
+export function createWorkerDatabase({ connectionString, userId }) {
+  if (!connectionString?.trim() || !userId?.trim()) {
+    throw new Error('DATABASE_URL과 TPA_FINANCE_USER_ID를 설정하세요.');
+  }
+  const pool = new Pool({
+    connectionString, ssl: { rejectUnauthorized: false }, max: 1,
+    connectionTimeoutMillis: 10000, statement_timeout: 15000, query_timeout: 15000,
+  });
+  pool.on('error', error => console.error(`Worker DB 연결 오류 (${error.code || 'DB_ERROR'}).`));
+  return {
+    async load(signal) {
+      const database = await getFullDatabase(userId, pool, signal);
+      if (database.userInfo.id !== userId) throw new Error('Worker에 설정한 TAM 계정을 확인하세요.');
+      return database;
+    },
+    close: () => pool.end(),
   };
 }
 

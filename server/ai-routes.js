@@ -1,12 +1,14 @@
 import express from 'express';
 import { aiWithUser, aiWithWorker, aiUserAccess, getFullDatabase } from './db.js';
 import { AiService } from './ai-core.js';
+import { createTpaFinanceRouter } from './tpa-finance.js';
 
 export function createAiRouter(authenticateToken, options = {}) {
   const router = express.Router();
-  const enabled = options.enabled || (() => process.env.AI_ENABLED === 'true');
+  const enabled = options.enabled || (() => (process.env.AI_ENABLED ?? process.env.AI_ENABLE) === 'true');
   const allowed=options.allowed||(async userId=>enabled()&&(await aiUserAccess(userId)).paid);
   const service=options.service||new AiService({withUser:aiWithUser,withWorker:aiWithWorker,snapshot:getFullDatabase,allowed,workerSecret:options.workerSecret});
+  router.use('/tpa', createTpaFinanceRouter(options.tpa));
   router.get('/capabilities',authenticateToken,async(req,res,next)=>{
     try {res.json({enabled:await allowed(req.user.id)});}catch(e){next(e);}
   });

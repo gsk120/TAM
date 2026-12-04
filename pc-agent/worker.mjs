@@ -154,7 +154,8 @@ export async function runWorker({
           const context = await send('context', identity, lease.signal);
           return run(JSON.stringify({
             instructions: context.snapshot.rules.instructions, question: context.question,
-            defaultQuestionMonth: context.month, snapshot: context.snapshot, previousConversation: context.history,
+            defaultQuestionMonth: context.month, questionReferenceDate: context.referenceDate,
+            snapshot: context.snapshot, previousConversation: context.history,
           }));
         };
         if (sessionId) {

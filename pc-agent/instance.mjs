@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { lstat, mkdir, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
@@ -9,6 +9,18 @@ import { atomicWrite, readOptional } from './state.mjs';
 const exec = promisify(execFile);
 const lockPath = root => path.join(root, 'instance.lock');
 const validPid = pid => Number.isSafeInteger(pid) && pid > 1;
+const groups = owner => [owner.group, ...Object.values(owner.groups || {})].filter(validPid);
+
+function pidExists(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (error.code === 'ESRCH') return false;
+    if (error.code === 'EPERM') return true;
+    throw error;
+  }
+}
 
 export function groupExists(group) {
   if (!validPid(group)) return false;
@@ -44,6 +56,7 @@ export async function lockInstance(root, shutdown, key = null, mode = 'foregroun
   }
   const owner = { pid: process.pid, id: randomUUID(), group: null, key };
   const save = () => atomicWrite(path.join(dir, 'owner.json'), JSON.stringify(owner));
+  let updates = Promise.resolve();
   const remember = result => atomicWrite(path.join(root, 'current-instance.json'),
     JSON.stringify({ key, mode, id: owner.id, result }));
   try {
@@ -67,13 +80,21 @@ export async function lockInstance(root, shutdown, key = null, mode = 'foregroun
   }, 500);
   timer.unref();
   return {
-    async child(group) {
-      owner.group = group;
-      await save();
+    child(group, channel) {
+      if (channel) {
+        owner.groups ??= {};
+        owner.groups[channel] = group;
+      } else {
+        owner.group = group;
+      }
+      const update = updates.then(save);
+      updates = update.catch(() => {});
+      return update;
     },
     async release(result) {
       clearInterval(timer);
-      if (!groupExists(owner.group)) {
+      await updates;
+      if (!groups(owner).some(groupExists)) {
         if (key !== null) await remember(result);
         await rm(dir, { recursive: true, force: true });
       }
@@ -110,14 +131,9 @@ async function stopInstance(root, { dir, owner, running, home }) {
   console.log('정상 종료를 요청했습니다. 워커가 종료될 때까지 기다립니다.');
   const deadline = performance.now() + 30000;
   while (performance.now() < deadline) {
-    if (!groupExists(owner.group) && await processStart(owner.pid) !== owner.started) {
+    if (!groups(owner).some(groupExists) && await processStart(owner.pid) !== owner.started) {
       // A failed ps lookup alone is insufficient evidence that the PID exited.
-      let exists = true;
-      try { process.kill(owner.pid, 0); } catch (error) {
-        if (error.code !== 'ESRCH') throw error;
-        exists = false;
-      }
-      if (!exists || await processStart(owner.pid)) {
+      if (!pidExists(owner.pid) || await processStart(owner.pid)) {
         const after = await inspectInstance(root);
         if (after.owner?.id === owner.id || (after.locked && !after.owner)) break;
         const record = await currentInstance(root);
@@ -134,7 +150,32 @@ async function stopInstance(root, { dir, owner, running, home }) {
   throw new Error('정상 종료를 확인하지 못했습니다. status와 logs를 확인하세요.');
 }
 
-export async function manageInstance(root, command, start) {
+async function recoverStoppedInstance(root, { dir, owner, running }, key) {
+  if (!key || running || owner?.key !== key || !owner.started || !validPid(owner.pid) ||
+      pidExists(owner.pid) || groups(owner).some(groupExists)) return false;
+  // Only one concurrent start may move the lock for this specific dead owner.
+  const guard = path.join(dir, 'recover-' + owner.id);
+  try {
+    await mkdir(guard, { mode: 0o700 });
+  } catch (error) {
+    if (['EEXIST', 'ENOENT'].includes(error.code)) return false;
+    throw error;
+  }
+  let moved = false;
+  try {
+    const current = JSON.parse(await readOptional(path.join(dir, 'owner.json')) ?? 'null');
+    if (current?.id !== owner.id) return false;
+    const stale = path.join(root, 'stale-' + owner.id);
+    await rename(dir, stale);
+    moved = true;
+    await rm(stale, { recursive: true, force: true });
+    return true;
+  } finally {
+    if (!moved) await rm(guard, { recursive: true, force: true });
+  }
+}
+
+export async function manageInstance(root, command, start, recoverKey) {
   const state = await inspectInstance(root);
   const { owner, locked, previous, home, running } = state;
   if (command === 'logs') return home;
@@ -146,7 +187,9 @@ export async function manageInstance(root, command, start) {
     }
     if (command === 'restart' && running) await stopInstance(root, state);
     const available = await inspectInstance(root);
-    if (available.locked) throw new Error('워커 잠금이 사용 중이거나 남아 있습니다. status를 확인하세요.');
+    if (available.locked && !await recoverStoppedInstance(root, available, recoverKey)) {
+      throw new Error('워커 잠금이 사용 중이거나 남아 있습니다. status를 확인하세요.');
+    }
     await start(command);
     return;
   }
@@ -158,7 +201,7 @@ export async function manageInstance(root, command, start) {
     const mode = { foreground: '포그라운드', background: '백그라운드' }[previous.mode];
     console.log(`${locked ? '실행 방식' : '마지막 실행 방식'}: ${mode ?? '기록 없음'}`);
   }
-  if (owner?.group) console.log(`마지막 Codex 그룹 번호: ${owner.group} (잔존 프로세스는 수동 확인)`);
+  if (owner && groups(owner).length) console.log(`마지막 Codex 그룹 번호: ${groups(owner).join(', ')} (잔존 프로세스는 수동 확인)`);
   if (home) {
     const state = await readOptional(path.join(home, 'status.json'));
     if (state) console.log(state);

@@ -67,6 +67,9 @@ export function createTelemetry(home, {
     phase(phase) {
       return update({ phase }, phase !== status.phase);
     },
+    webPhase(webPhase) {
+      return update({ webPhase }, webPhase !== status.webPhase);
+    },
     failure(recentError) {
       return update({ recentError, recentErrorAt: new Date(now()).toISOString() }, true);
     },
