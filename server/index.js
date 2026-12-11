@@ -1,7 +1,8 @@
 import { createAiRouter } from './ai-routes.js';
 import { createAssetImportRouter } from './asset-import-routes.js';
+import { createExcelUploadRouter } from './excel-upload-routes.js';
 import { createSessionAuth, createPasswordRouter, passwordValidationError } from './session-auth.js';
-import { getAuthUserById, updateAccountPassword } from './db.js';
+import { getAuthUserById, updateAccountPassword, normalizeTransaction, insertTransactions } from './db.js';
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
@@ -21,25 +22,8 @@ if (typeof JWT_SECRET !== 'string' || !JWT_SECRET.trim()) {
   throw new Error('JWT_SECRET이 설정되지 않았습니다. 환경변수에 비밀키를 설정한 후 서버를 시작하세요.');
 }
 
-function normalizeTransaction(transaction, fallbackId = String(Date.now())) {
-  return {
-    id: transaction.id || fallbackId,
-    date: transaction.date || '', amount: Number(transaction.amount) || 0,
-    category: transaction.category || '', category_id: transaction.category_id || '', subcategory: transaction.subcategory || '',
-    type: transaction.type || '지출', description: transaction.description || '', memo: transaction.memo || '',
-    account: transaction.account || '', payment_method: transaction.payment_method || '', asset_type: transaction.asset_type || '',
-    owner: transaction.owner || '', created_at: transaction.created_at || new Date().toISOString(),
-  };
-}
-
-function transactionParams(t, userId) {
-  return [t.id, userId, t.date, t.amount, t.category, t.category_id, t.subcategory, t.type, t.description, t.memo, t.account, t.payment_method, t.asset_type, t.owner, t.created_at];
-}
-
-const insertTransactionSql = `INSERT INTO transactions (id, user_id, date, amount, category, category_id, subcategory, type, description, memo, account, payment_method, asset_type, owner, created_at)
-  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`;
-
 app.use(cors());
+app.use('/api/imports/excel', createExcelUploadRouter());
 app.use(express.json({ limit: '10mb' }));
 
 // Auth 미들웨어 (JWT 검증)
@@ -203,7 +187,7 @@ async function replaceUserDatabase(client, userId, source) {
 
   for (const [index, transaction] of (source.transactions || []).entries()) {
     const normalized = normalizeTransaction(transaction, `restore_${Date.now()}_${index}`);
-    await client.query(insertTransactionSql, transactionParams(normalized, userId));
+    await insertTransactions(client, userId, [normalized]);
   }
   for (const [yearMonth, data] of Object.entries(source.monthlyBudgets || {})) {
     await client.query('INSERT INTO monthly_budgets (year_month, user_id, budget_data, updated_at) VALUES ($1, $2, $3, $4)', [yearMonth, userId, JSON.stringify(data), new Date().toISOString()]);
@@ -512,7 +496,7 @@ app.post('/api/transactions/batch', authenticateToken, async (req, res) => {
   try {
     const transactions = input.map((item, index) => normalizeTransaction(item, `tx_${Date.now()}_${index}`));
     await client.query('BEGIN');
-    for (const t of transactions) await client.query(insertTransactionSql, transactionParams(t, req.user.id));
+    await insertTransactions(client, req.user.id, transactions);
     await client.query('COMMIT');
     res.json({ success: true, transactions });
   } catch (err) { await client.query('ROLLBACK'); res.status(500).json({ error: err.message }); }
@@ -531,7 +515,7 @@ app.post('/api/transactions/:id/split', authenticateToken, async (req, res) => {
     const transactions = input.map((item, index) => normalizeTransaction({ ...original, ...item, id: item.id || `${req.params.id}_split_${Date.now()}_${index}` }));
     if (transactions.reduce((sum, t) => sum + t.amount, 0) !== Number(original.amount)) throw new Error('Split amounts must equal the original transaction amount');
     await client.query('DELETE FROM transactions WHERE id=$1 AND user_id=$2', [req.params.id, req.user.id]);
-    for (const t of transactions) await client.query(insertTransactionSql, transactionParams(t, req.user.id));
+    await insertTransactions(client, req.user.id, transactions);
     await client.query('COMMIT');
     res.json({ success: true, transactions });
   } catch (err) { await client.query('ROLLBACK'); res.status(err.message === 'Transaction not found' ? 404 : 400).json({ error: err.message }); }

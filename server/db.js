@@ -2,6 +2,9 @@ import pg from 'pg';
 import bcrypt from 'bcryptjs';
 import { randomUUID, createHash } from 'node:crypto';
 import { applyAssetImport, buildAssetReview, currentKstMonth, emptyImportMappings } from './asset-import.js';
+import { initialImportDecisions, importSelectionSummary, isExcludedRow } from './asset-import-selection.js';
+import { detectDuplicates } from './transaction-workbook.js';
+import { DEFAULT_CATEGORIES, DEFAULT_INCOME_CATEGORIES } from './finance.js';
 
 const { Pool } = pg;
 
@@ -458,11 +461,12 @@ export async function lockAssetAccount(client, userId) {
   await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`assets:${userId}`]);
 }
 
-export async function withAssetTransaction(pool, userId, task) {
+export async function withAssetTransaction(pool, userId, task, { bounded = false } = {}) {
   if (!userId) throw new Error('사용자 인증이 필요합니다.');
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    if (bounded) await client.query("SET LOCAL lock_timeout = '3s'; SET LOCAL statement_timeout = '10s'");
     await lockAssetAccount(client, userId);
     const result = await task(client);
     await client.query('COMMIT');
@@ -471,12 +475,18 @@ export async function withAssetTransaction(pool, userId, task) {
   finally { client.release(); }
 }
 
+const defaultImportMembers = [{ id: 'm1', name: '남편' }, { id: 'm2', name: '아내' }, { id: 'm3', name: '가족공동' }];
+
+async function readImportSettings(client, userId, keys) {
+  const settings = await client.query('SELECT key, value FROM settings WHERE user_id=$1 AND key = ANY($2::text[])', [userId, keys]);
+  return Object.fromEntries(settings.rows.map(r => [r.key, typeof r.value === 'string' ? JSON.parse(r.value) : r.value]));
+}
+
 async function readAssetImportState(client, userId, month) {
-  const settings = await client.query('SELECT key, value FROM settings WHERE user_id=$1 AND key = ANY($2::text[])', [userId, ['assetStructure', 'assetImportMappings', 'familyMembers']]);
-  const values = Object.fromEntries(settings.rows.map(r => [r.key, typeof r.value === 'string' ? JSON.parse(r.value) : r.value]));
+  const values = await readImportSettings(client, userId, ['assetStructure', 'assetImportMappings', 'familyMembers']);
   const assets = await client.query('SELECT asset_data FROM monthly_assets WHERE user_id=$1 AND year_month=$2', [userId, month]);
   const raw = assets.rows[0]?.asset_data;
-  return { structure: values.assetStructure || { cashItems: [], investItems: [], debtItems: [] }, mappings: values.assetImportMappings || emptyImportMappings(), members: values.familyMembers || [{ id: 'm1', name: '남편' }, { id: 'm2', name: '아내' }, { id: 'm3', name: '가족공동' }], snapshot: typeof raw === 'string' ? JSON.parse(raw) : raw || { cash: {}, invest: {}, debt: {} } };
+  return { structure: values.assetStructure || { cashItems: [], investItems: [], debtItems: [] }, mappings: values.assetImportMappings || emptyImportMappings(), members: values.familyMembers || defaultImportMembers, snapshot: typeof raw === 'string' ? JSON.parse(raw) : raw || { cash: {}, invest: {}, debt: {} } };
 }
 
 export async function previewAssetImport(userId, month, memberId, parsed, pool) {
@@ -511,10 +521,203 @@ export async function commitAssetImport(userId, input, parsed, pool) {
     merged.mappings.requests[input.requestId] = { result: merged.result, month: input.month, fingerprint, snapshotUpdated };
     const requests = Object.entries(merged.mappings.requests);
     if (requests.length > 100) merged.mappings.requests = Object.fromEntries(requests.slice(-100));
-    for (const [key, value] of [['assetStructure', merged.structure], ['assetImportMappings', merged.mappings]]) await client.query('INSERT INTO settings (key,user_id,value) VALUES ($1,$2,$3) ON CONFLICT (user_id,key) DO UPDATE SET value=EXCLUDED.value', [key, userId, JSON.stringify(value)]);
-    if (snapshotUpdated) await client.query('INSERT INTO monthly_assets (year_month,user_id,asset_data,updated_at) VALUES ($1,$2,$3,$4) ON CONFLICT (user_id,year_month) DO UPDATE SET asset_data=EXCLUDED.asset_data,updated_at=EXCLUDED.updated_at', [input.month, userId, JSON.stringify(merged.snapshot), new Date().toISOString()]);
+    await writeAssetImport(client, userId, input.month, merged, snapshotUpdated);
     return { result: merged.result, assetStructure: merged.structure, snapshot: snapshotUpdated ? merged.snapshot : state.snapshot, snapshotUpdated, assetImportMappings: merged.mappings, month: input.month };
   });
+}
+
+export function normalizeTransaction(transaction, fallbackId = String(Date.now())) {
+  return {
+    id: transaction.id || fallbackId,
+    date: transaction.date || '', amount: Number(transaction.amount) || 0,
+    category: transaction.category || '', category_id: transaction.category_id || '', subcategory: transaction.subcategory || '',
+    type: transaction.type || '지출', description: transaction.description || '', memo: transaction.memo || '',
+    account: transaction.account || '', payment_method: transaction.payment_method || '', asset_type: transaction.asset_type || '',
+    owner: transaction.owner || '', created_at: transaction.created_at || new Date().toISOString(),
+  };
+}
+
+function transactionParams(t, userId) {
+  return [t.id, userId, t.date, t.amount, t.category, t.category_id, t.subcategory, t.type, t.description, t.memo, t.account, t.payment_method, t.asset_type, t.owner, t.created_at];
+}
+
+export async function insertTransactions(client, userId, transactions, batchSize = 1) {
+  const columns = 'id, user_id, date, amount, category, category_id, subcategory, type, description, memo, account, payment_method, asset_type, owner, created_at';
+  for (let start = 0; start < transactions.length; start += batchSize) {
+    const values = transactions.slice(start, start + batchSize).flatMap(t => transactionParams(t, userId));
+    const tuples = [];
+    for (let offset = 0; offset < values.length; offset += 15) {
+      tuples.push('(' + Array.from({ length: 15 }, (_, index) => '$' + (offset + index + 1)).join(', ') + ')');
+    }
+    await client.query('INSERT INTO transactions (' + columns + ') VALUES ' + tuples.join(', '), values);
+  }
+}
+
+export async function findExcelUploadAccount(hash, pool) {
+  pool ||= await getDb();
+  const result = await pool.query(
+    'SELECT u.id, u.username FROM public.excel_upload_tokens t JOIN public.users u ON u.id=t.user_id WHERE t.token_hash=$1 AND t.is_active',
+    [hash],
+  );
+  return result.rows[0] || null;
+}
+
+export function openExcelUploadOperatorDatabase(connectionString) {
+  if (!connectionString?.trim()) throw new Error('DATABASE_URL_REQUIRED');
+  return new Pool({
+    connectionString, ssl: { rejectUnauthorized: false }, max: 1,
+    connectionTimeoutMillis: 10_000, statement_timeout: 10_000,
+  });
+}
+
+export async function createExcelUploadToken(userId, hash, pool) {
+  pool ||= await getDb();
+  const result = await pool.query(
+    'INSERT INTO public.excel_upload_tokens (user_id, token_hash, is_active) SELECT id, $2, TRUE FROM public.users WHERE id=$1 RETURNING user_id',
+    [userId, hash],
+  );
+  return result.rowCount === 1;
+}
+
+export async function listExcelUploadTokens(userId, pool) {
+  pool ||= await getDb();
+  const result = await pool.query(
+    'SELECT token_hash, is_active FROM public.excel_upload_tokens WHERE user_id=$1 ORDER BY token_hash',
+    [userId],
+  );
+  return result.rows;
+}
+
+export async function revokeExcelUploadToken(userId, hash, pool) {
+  pool ||= await getDb();
+  const result = await pool.query(
+    'UPDATE public.excel_upload_tokens SET is_active=FALSE WHERE user_id=$1 AND token_hash=$2 RETURNING token_hash',
+    [userId, hash],
+  );
+  return result.rowCount === 1;
+}
+
+async function readExcelUpload(client, userId, key) {
+  const result = await client.query(
+    'SELECT import_id, fingerprint, month, transaction_result, asset_result FROM public.excel_upload_requests WHERE user_id=$1 AND request_key=$2',
+    [userId, key],
+  );
+  return result.rows[0];
+}
+
+export async function claimExcelUpload(userId, { key, fingerprint, month }, pool) {
+  pool ||= await getDb();
+  return withAssetTransaction(pool, userId, async client => {
+    const existing = await readExcelUpload(client, userId, key);
+    if (existing) return { ...existing, transaction_result: existing.transaction_result?.report ?? null };
+    const result = await client.query(
+      'INSERT INTO public.excel_upload_requests (user_id, request_key, import_id, fingerprint, month) VALUES ($1,$2,$3,$4,$5) RETURNING import_id, fingerprint, month, transaction_result, asset_result',
+      [userId, key, randomUUID(), fingerprint, month],
+    );
+    return result.rows[0];
+  }, { bounded: true });
+}
+
+export class ExcelUploadMemberError extends Error {}
+
+export async function saveExcelUploadTransactions(account, { key, memberName, workbook }, pool) {
+  pool ||= await getDb();
+  const userId = account.id;
+  return withAssetTransaction(pool, userId, async client => {
+    const request = await readExcelUpload(client, userId, key);
+    if (request.transaction_result) return request.transaction_result.report;
+
+    const settings = await readImportSettings(client, userId, ['familyMembers', 'categories', 'incomeCategories']);
+    const members = settings.familyMembers?.length ? settings.familyMembers : defaultImportMembers;
+    const matches = members.filter(item => item.name === memberName);
+    if (matches.length !== 1) throw new ExcelUploadMemberError();
+    const [member] = matches;
+
+    const { rows } = await client.query(
+      'SELECT date, amount, category, description FROM transactions WHERE user_id=$1 AND date LIKE $2 ORDER BY date DESC, id DESC',
+      [userId, request.month + '%'],
+    );
+    const candidates = detectDuplicates(
+      workbook.transactions.map(tx => ({ ...tx, owner: member.name })),
+      rows.map(row => ({ ...row, category: row.category === '통신' ? '통신비' : row.category, description: row.description || '' })),
+    );
+    // Match the defaults used when the web loads a legacy account without stored categories.
+    const expenses = Array.isArray(settings.categories) ? settings.categories : account.username === 'togom' ? DEFAULT_CATEGORIES : [];
+    const income = Array.isArray(settings.incomeCategories) ? settings.incomeCategories : account.username === 'togom' ? DEFAULT_INCOME_CATEGORIES : [];
+    const expensesByName = new Map();
+    for (const category of expenses) {
+      const legacyTelecom = category.name === '통신' || category.id === 'cat_comm';
+      const name = legacyTelecom ? '통신비' : category.name;
+      if (!expensesByName.has(name)) expensesByName.set(name, legacyTelecom ? 'cat_comm' : category.id);
+    }
+    const selected = candidates.filter(tx => tx.selected).map(tx => normalizeTransaction({
+      ...tx,
+      id: 'import_' + randomUUID(),
+      category_id: expensesByName.get(tx.category) ||
+        income.find(category => category.name === tx.category)?.id || '',
+    }));
+    await insertTransactions(client, userId, selected, 250);
+    const report = {
+      status: 'completed',
+      insertedCount: selected.length,
+      duplicateCount: candidates.length - selected.length,
+      ...workbook.issues,
+    };
+    await client.query('UPDATE public.excel_upload_requests SET transaction_result=$3::jsonb WHERE user_id=$1 AND request_key=$2',
+      [userId, key, JSON.stringify({ memberId: member.id, report })]);
+    return report;
+  }, { bounded: true });
+}
+
+async function writeAssetImport(client, userId, month, merged, snapshotUpdated) {
+  for (const [key, value] of [['assetStructure', merged.structure], ['assetImportMappings', merged.mappings]]) {
+    await client.query('INSERT INTO settings (key,user_id,value) VALUES ($1,$2,$3) ON CONFLICT (user_id,key) DO UPDATE SET value=EXCLUDED.value', [key, userId, JSON.stringify(value)]);
+  }
+  if (snapshotUpdated) {
+    await client.query('INSERT INTO monthly_assets (year_month,user_id,asset_data,updated_at) VALUES ($1,$2,$3,$4) ON CONFLICT (user_id,year_month) DO UPDATE SET asset_data=EXCLUDED.asset_data,updated_at=EXCLUDED.updated_at', [month, userId, JSON.stringify(merged.snapshot), new Date().toISOString()]);
+  }
+}
+
+async function applyExcelUploadAssets(client, userId, month, memberId, parsed, now) {
+  const skipped = reason => ({ status: 'skipped', updatedCount: 0, heldCount: 0, reason });
+  if (month !== currentKstMonth(now)) return skipped('NOT_CURRENT_MONTH');
+  if (!parsed) return { ...skipped('INVALID_ASSET_SHEET'), status: 'failed', retryable: false };
+  if (!parsed.transactionCount) return skipped('NO_TRANSACTIONS_FOR_MONTH');
+
+  const state = await readAssetImportState(client, userId, month);
+  const member = state.members.find(item => item.id === memberId);
+  if (!member) return skipped('MEMBER_NO_LONGER_AVAILABLE');
+  const rows = buildAssetReview(parsed, member, state.structure, state.mappings, month);
+  const decisions = initialImportDecisions(rows);
+  for (const decision of Object.values(decisions)) {
+    if (decision.action === 'new') decision.selected = false;
+  }
+  const eligibleCount = rows.filter(row => !isExcludedRow(row, decisions[row.key])).length;
+  const summary = importSelectionSummary(rows, decisions);
+  if (!summary.selected && !summary.deposits) {
+    return { ...skipped('NO_AUTO_SELECTED_ASSETS'), heldCount: eligibleCount };
+  }
+
+  const merged = applyAssetImport({
+    ...state, parsed, member, month, decisions,
+    selectionMode: 'explicit', now: now.toISOString(),
+  });
+  const updatedCount = merged.result.applied.length;
+  if (updatedCount) await writeAssetImport(client, userId, month, merged, true);
+  return { status: 'completed', updatedCount, heldCount: eligibleCount - updatedCount };
+}
+
+export async function saveExcelUploadAssets(userId, { key, assets, now = new Date() }, pool) {
+  pool ||= await getDb();
+  return withAssetTransaction(pool, userId, async client => {
+    const request = await readExcelUpload(client, userId, key);
+    if (request.asset_result) return request.asset_result;
+    if (!request.transaction_result) throw new Error('Transaction phase is incomplete');
+    const report = await applyExcelUploadAssets(client, userId, request.month, request.transaction_result.memberId, assets, now);
+    await client.query('UPDATE public.excel_upload_requests SET asset_result=$3::jsonb WHERE user_id=$1 AND request_key=$2',
+      [userId, key, JSON.stringify(report)]);
+    return report;
+  }, { bounded: true });
 }
 
 export async function updateImportMapping(userId, key, excluded, pool) {
