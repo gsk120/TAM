@@ -347,6 +347,16 @@ export function calculateMonthlyMetrics(transactions, yearMonth, categoryBudgets
   };
 }
 
+export function calculateRealConsumptionDailyRecommendation(remainingBudget, referenceDate) {
+  const [year, month, day] = referenceDate.split('-').map(Number);
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const remainingDays = lastDay - day;
+  return {
+    remainingDays,
+    dailyAllowance: remainingDays > 0 ? Math.round(Math.max(0, remainingBudget) / remainingDays) : null,
+  };
+}
+
 export function formatKRW(val) {
   const num = Math.round(Number(val) || 0);
   return num.toLocaleString('ko-KR') + '원';

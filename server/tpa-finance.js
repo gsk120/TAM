@@ -1,7 +1,7 @@
 import express from 'express';
 import { effectiveCategoryBudgets, problem } from './ai-core.js';
 import { getFullDatabase } from './db.js';
-import { calculateMonthlyMetrics, isFixedCat, isVariableCat } from './finance.js';
+import { calculateMonthlyMetrics, calculateRealConsumptionDailyRecommendation, isFixedCat, isVariableCat } from './finance.js';
 import { workerSecretMatches } from './worker-auth.js';
 
 export function parseTpaDate(value) {
@@ -16,10 +16,10 @@ export function parseTpaDate(value) {
 }
 
 export function calculateTpaBudget(db, referenceDate) {
-  const date = parseTpaDate(referenceDate);
+  parseTpaDate(referenceDate);
   const month = referenceDate.slice(0, 7);
   const transactions = (db.transactions || []).filter(transaction => transaction.date <= referenceDate);
-  const { categoryDetails } = calculateMonthlyMetrics(
+  const { categoryDetails, realConsumptionBudget, realConsumptionTotal } = calculateMonthlyMetrics(
     transactions, month, effectiveCategoryBudgets(db, month), db.categories, db.incomeCategories
   );
   const totalBudget = categoryDetails.reduce((total, category) => total + (Number(category.budget) || 0), 0);
@@ -27,13 +27,10 @@ export function calculateTpaBudget(db, referenceDate) {
     .filter(category => isFixedCat(category) || isVariableCat(category))
     .reduce((total, category) => total + category.spent, 0);
   const remaining = totalBudget - spent;
-  const lastDay = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate();
-  const remainingDays = lastDay - date.getUTCDate() + 1;
   return {
     referenceDate, totalBudget, spent, remaining,
     usagePercent: totalBudget > 0 ? spent / totalBudget * 100 : null,
-    remainingDays,
-    dailyAllowance: totalBudget > 0 ? Math.floor(Math.max(0, remaining) / remainingDays) : null,
+    ...calculateRealConsumptionDailyRecommendation(realConsumptionBudget - realConsumptionTotal, referenceDate),
   };
 }
 

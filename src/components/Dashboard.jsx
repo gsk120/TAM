@@ -1,10 +1,10 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { useApp } from '../context/AppContext';
-import { formatKRW, sortCategoriesByCostType, isFixedCat, isOneOffCat, isVariableCat } from '../utils/finance';
+import { calculateMonthlyMetrics, calculateRealConsumptionDailyRecommendation, formatKRW, sortCategoriesByCostType, isFixedCat, isOneOffCat, isVariableCat } from '../utils/finance';
 import { TrendingUp, AlertTriangle, DollarSign, HeartPulse, PiggyBank, CreditCard, ShoppingBag, Calendar, Landmark } from 'lucide-react';
 
 export default function Dashboard() {
-  const { currentMetrics, yearlyMetrics, selectedMonth } = useApp();
+  const { db, currentMetrics, effectiveCategoryBudgets, yearlyMetrics, selectedMonth } = useApp();
 
   const annualTotals = yearlyMetrics.reduce((totals, month) => ({
     totalIncome: totals.totalIncome + month.totalIncome,
@@ -56,11 +56,20 @@ export default function Dashboard() {
   const isCurrentMonth = now.getFullYear() === year && (now.getMonth() + 1) === month;
 
   const elapsedDays = isCurrentMonth ? Math.min(now.getDate(), totalDaysInMonth) : totalDaysInMonth;
-  const remainingDays = isCurrentMonth ? Math.max(0, totalDaysInMonth - elapsedDays) : 0;
-
   const dailyAverageSpent = elapsedDays > 0 ? realConsumptionTotal / elapsedDays : 0;
-  const remainingRealConsumptionBudget = realConsumptionBudget - realConsumptionTotal;
-  const dailyRecommendedSpent = remainingDays > 0 ? Math.max(0, remainingRealConsumptionBudget / remainingDays) : 0;
+  const referenceDate = isCurrentMonth ? `${selectedMonth}-${String(elapsedDays).padStart(2, '0')}` : null;
+  const dailyRecommendation = useMemo(() => {
+    if (!referenceDate) return null;
+    const hasFutureTransactions = db.transactions.some(transaction =>
+      transaction.date.startsWith(selectedMonth) && transaction.date > referenceDate);
+    const metrics = hasFutureTransactions
+      ? calculateMonthlyMetrics(db.transactions.filter(transaction => transaction.date <= referenceDate),
+        selectedMonth, effectiveCategoryBudgets, db.categories, db.incomeCategories)
+      : currentMetrics;
+    return calculateRealConsumptionDailyRecommendation(
+      metrics.realConsumptionBudget - metrics.realConsumptionTotal, referenceDate);
+  }, [currentMetrics, db.transactions, db.categories, db.incomeCategories,
+    effectiveCategoryBudgets, referenceDate, selectedMonth]);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
@@ -235,9 +244,14 @@ export default function Dashboard() {
             </div>
           </div>
           <div style={{ fontSize: '0.75rem', color: 'var(--text-dim)', marginTop: 'auto', paddingTop: '6px' }}>
-            {remainingDays > 0
-              ? `일 권장: ${formatKRW(dailyRecommendedSpent)} (남은 D-${remainingDays}일)`
-              : `당월 완료 (${totalDaysInMonth}일 경과)`}
+            {dailyRecommendation ? (
+              <>
+                <div>실소비 일 권장액 {dailyRecommendation.dailyAllowance === null ? '—' : formatKRW(dailyRecommendation.dailyAllowance)}</div>
+                <div>{dailyRecommendation.remainingDays > 0
+                  ? `내일부터 월말까지 ${dailyRecommendation.remainingDays}일 기준`
+                  : '오늘 이후 이번 달에 남은 날짜가 없어요.'}</div>
+              </>
+            ) : `당월 완료 (${totalDaysInMonth}일 경과)`}
           </div>
         </div>
 

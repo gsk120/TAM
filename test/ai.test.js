@@ -59,15 +59,42 @@ test('TPA daily budget matches regular spending rules and excludes entries after
   };
   assert.deepEqual(calculateTpaBudget(db, '2026-10-15'), {
     referenceDate: '2026-10-15', totalBudget: 1500, spent: 450, remaining: 1050,
-    usagePercent: 30, remainingDays: 17, dailyAllowance: 61,
+    usagePercent: 30, remainingDays: 16, dailyAllowance: 50,
   });
   assert.equal(calculateTpaBudget({ categories: [] }, '2028-02-29').dailyAllowance, null);
   assert.throws(() => calculateTpaBudget(db, '2026-02-29'), { status: 400 });
-  db.transactions.push({ date: '2026-10-31', type: '지출', category: '식비', amount: 500 });
-  const overBudget = calculateTpaBudget(db, '2026-10-31');
+  db.transactions.push({ date: '2026-10-30', type: '지출', category: '식비', amount: 500 });
+  const overBudget = calculateTpaBudget(db, '2026-10-30');
   assert.equal(overBudget.remaining, -100);
   assert.equal(overBudget.remainingDays, 1);
   assert.equal(overBudget.dailyAllowance, 0);
+});
+
+test('TPA real-consumption recommendation reproduces the December example and handles month end', () => {
+  const db = {
+    categories: [
+      { name: '식비', costType: 'variable', defaultBudget: 1500000 },
+      { name: '주거비', costType: 'fixed', defaultBudget: 4000000 },
+    ],
+    transactions: [
+      { date: '2026-12-16', type: '지출', category: '식비', amount: 431250 },
+      { date: '2026-12-16', type: '지출', category: '주거비', amount: 276734 },
+      { date: '2026-12-17', type: '지출', category: '식비', amount: 90 },
+    ],
+  };
+  const midMonth = calculateTpaBudget(db, '2026-12-16');
+  assert.equal(midMonth.totalBudget, 5500000);
+  assert.equal(midMonth.spent, 707984);
+  assert.equal(midMonth.remaining, 4792016);
+  assert.equal(Math.floor(midMonth.remaining / 16), 299501);
+  assert.equal(midMonth.remainingDays, 15);
+  assert.equal(midMonth.dailyAllowance, 71250);
+  assert.equal(calculateTpaBudget(db, '2026-12-17').dailyAllowance, 76333);
+
+  const monthEnd = calculateTpaBudget(db, '2026-12-31');
+  assert.equal(monthEnd.remaining, 4791926);
+  assert.equal(monthEnd.remainingDays, 0);
+  assert.equal(monthEnd.dailyAllowance, null);
 });
 
 test('TPA budget authentication is isolated and works with web AI disabled', async t => {
